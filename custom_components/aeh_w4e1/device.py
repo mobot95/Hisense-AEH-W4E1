@@ -26,16 +26,14 @@ from .bitmap import BITMAP_PROPERTIES, SettingsBitmap
 from .encryption import LanSession
 from .protocol import (
     AC_PROPERTIES,
+    PRESET_NONE,
+    PRESET_PROPERTIES,
+    PRESET_SETTINGS,
     AcWorkMode,
     AirFlow,
-    Economy,
-    EightHeat,
     FanSpeed,
-    FastColdHeat,
     Power,
     PropertyError,
-    Quiet,
-    SleepMode,
     build_read_command,
     build_write_command,
     convert_value,
@@ -56,12 +54,15 @@ BACKOFF_BASE = 1.6
 BACKOFF_MAX = 10.0
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=10, connect=5)
 
-# How long after a positively-authenticated contact (key exchange or a
-# validated datapoint) we consider an IP binding trustworthy for writes.
+# How long a verified datapoint keeps an IP binding trustworthy for writes.
 BINDING_TRUST_SECONDS = 900.0
 
 # Delay before the first full status poll after startup (seconds).
 FIRST_REFRESH_DELAY = 30.0
+
+# Bound how long an HVAC write can wait for confirmation.
+HVAC_CONFIRMATION_TIMEOUT = 20.0
+SLEEP_CONFIRMATION_TIMEOUT = 90.0
 
 # t_control_value echoes: bare values 0..4 are command echoes (not real
 # bitmaps) and must never be stored as the cached bitmap. Real bitmaps
@@ -75,6 +76,32 @@ class _Command:
     order: int
     payload: dict = field(compare=False)
     updater: Callable[[], None] | None = field(compare=False)
+
+
+@dataclass
+class _HvacTarget:
+    power: Power | None
+    mode: AcWorkMode | None
+    order: int
+    force: bool = False
+
+
+@dataclass
+class _PresetTarget:
+    preset: str
+    order: int
+    unconfirmed: set[str]
+
+
+@dataclass
+class _ConfirmedWrite:
+    name: str
+    value: int
+    timeout: asyncio.TimerHandle
+    next_read: float = 0.0
+    reported: int | None = None
+    next_retry: float = float("inf")
+    retries: int = 0
 
 
 @dataclass
@@ -119,12 +146,17 @@ class AehW4e1Device:
 
         self.available = False
         self.last_contact = 0.0  # monotonic ts of last authenticated contact
+        self._command_peer: str | None = None
+        self._last_key_exchange = 0.0
         self._last_reg = 0.0
         self._local_ip = config.local_ip
         self._wake = asyncio.Event()
-        self._sleep_retry_task: asyncio.Task | None = None
-        self._sleep_retry_target: int | None = None
-        self._sleep_retry_cancelled = False
+        self._hvac_target: _HvacTarget | None = None
+        self._hvac_write: _ConfirmedWrite | None = None
+        self._reported_hvac: dict[str, int] = {}
+        self._preset_target: _PresetTarget | None = None
+        self._preset_write: _ConfirmedWrite | None = None
+        self._reported_presets: dict[str, int] = {}
         self._session: aiohttp.ClientSession | None = None
         self._owns_session = False
         self._tasks: list[asyncio.Task] = []
@@ -137,10 +169,15 @@ class AehW4e1Device:
 
     @property
     def binding_is_trusted(self) -> bool:
-        """True when the current host IP was confirmed by an encrypted exchange."""
+        """Return whether a recent signed datapoint confirmed the current host."""
         return (
             self.last_contact > 0 and time.monotonic() - self.last_contact < BINDING_TRUST_SECONDS
         )
+
+    @property
+    def command_peer(self) -> str | None:
+        """Return the address allowed to poll the current session."""
+        return self._command_peer
 
     def set_callbacks(
         self,
@@ -172,8 +209,8 @@ class AehW4e1Device:
         ]
 
     async def stop(self) -> None:
-        if self._sleep_retry_task is not None:
-            self._sleep_retry_task.cancel()
+        self._cancel_hvac_transition()
+        self._cancel_preset_transition()
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -194,19 +231,35 @@ class AehW4e1Device:
 
     @property
     def pending_command_count(self) -> int:
-        return len(self._commands)
+        return (
+            len(self._commands)
+            + int(self._hvac_target is not None)
+            + int(self._preset_target is not None)
+        )
+
+    def get_preset(self) -> str:
+        if self._preset_target is not None:
+            return self._preset_target.preset
+        return next(
+            (preset for preset, (name, value) in PRESET_SETTINGS.items() if self.get(name) == value),
+            PRESET_NONE,
+        )
 
     def get_power(self) -> int:
-        control = self.get("t_control_value")
-        if control:
-            return SettingsBitmap(control).get("t_power")
-        return int(self.get("t_power") or 0)
+        if self._hvac_target is not None and self._hvac_target.power is not None:
+            return int(self._hvac_target.power)
+        return self._cached_hvac_value("t_power")
 
     def get_work_mode(self) -> int:
+        if self._hvac_target is not None and self._hvac_target.mode is not None:
+            return int(self._hvac_target.mode)
+        return self._cached_hvac_value("t_work_mode")
+
+    def _cached_hvac_value(self, name: str) -> int:
         control = self.get("t_control_value")
         if control:
-            return SettingsBitmap(control).get("t_work_mode")
-        return int(self.get("t_work_mode") or 0)
+            return SettingsBitmap(control).get(name)
+        return int(self.get(name) or 0)
 
     def get_temperature(self) -> int | None:
         control = self.get("t_control_value")
@@ -236,27 +289,49 @@ class AehW4e1Device:
             raise PropertyError(f'Cannot update read-only property "{name}"')
 
         typed_value = convert_value(name, value)
-        if name != "t_control_value" and self.uses_control_value and name in BITMAP_PROPERTIES:
-            await self._send_via_bitmap(name, typed_value)
+        if name == "t_power":
+            self._set_hvac_target(Power(typed_value), None, force=True)
             return
-
-        payload = build_write_command(name, typed_value)
-        self._enqueue(PRIORITY_COMMAND, payload, self._make_optimistic_updater(name, typed_value))
+        if name == "t_work_mode":
+            self._set_hvac_target(None, AcWorkMode(typed_value), force=True)
+            return
+        if name == "t_control_value":
+            self._cancel_hvac_transition()
+            self._reported_hvac.clear()
+            self._cancel_preset_transition()
+            self._reported_presets.clear()
+        elif name in PRESET_PROPERTIES:
+            self._cancel_preset_transition()
+            self._reported_presets.pop(name, None)
+        use_bitmap = self.uses_control_value and name in BITMAP_PROPERTIES
+        updater = self._make_optimistic_updater(name, typed_value, use_bitmap=use_bitmap)
+        self._enqueue(PRIORITY_COMMAND, self._encode_write(name, typed_value), updater)
         # Apply the optimistic state immediately: the UI reflects the click
         # right away, and the module confirms/corrects via datapoint pushes
         # when it executes the command.
-        self._apply_update(name, typed_value)
+        updater()
 
-    def _make_optimistic_updater(self, name: str, typed_value) -> Callable[[], None]:
+    def _encode_write(self, name: str, value: int) -> dict:
+        if self.uses_control_value and name in BITMAP_PROPERTIES:
+            control = SettingsBitmap(self.get("t_control_value"))
+            for field, reported in self._reported_hvac.items():
+                control = control.with_field(field, reported)
+            return build_write_command("t_control_value", control.with_field(name, value).raw)
+        return build_write_command(name, value)
+
+    def _make_optimistic_updater(
+        self, name: str, typed_value: int, *, use_bitmap: bool
+    ) -> Callable[[], None]:
         def updater() -> None:
-            self._apply_update(name, typed_value)
+            if use_bitmap:
+                # Reapply only this field when the module polls. Other fields
+                # may already contain a newer selection or device update.
+                control = SettingsBitmap(self.get("t_control_value") or 0)
+                self._apply_update("t_control_value", control.with_field(name, typed_value).raw)
+            else:
+                self._apply_update(name, typed_value)
 
         return updater
-
-    async def _send_via_bitmap(self, name: str, value) -> None:
-        control = self.get("t_control_value") or 0
-        updated = SettingsBitmap(control).with_field(name, value)
-        await self.send_command("t_control_value", updated.raw)
 
     def queue_status_refresh(self) -> None:
         """Queue GET commands for every property (device answers via datapoint)."""
@@ -266,9 +341,12 @@ class AehW4e1Device:
             )
             return
         for name in AC_PROPERTIES:
-            command = build_read_command(name, self._cmd_id)
-            self._cmd_id += 1
-            self._enqueue(PRIORITY_STATUS, command, None)
+            self._enqueue(PRIORITY_STATUS, self._read_property(name), None)
+
+    def _read_property(self, name: str) -> dict:
+        command = build_read_command(name, self._cmd_id)
+        self._cmd_id += 1
+        return command
 
     def _enqueue(self, priority: int, payload: dict, updater: Callable[[], None] | None) -> None:
         heapq.heappush(self._commands, _Command(priority, self._command_order, payload, updater))
@@ -279,7 +357,7 @@ class AehW4e1Device:
     # ------------------------------------------------------- high-level setters
 
     async def set_power(self, value: Power) -> None:
-        await self.send_command("t_power", int(value))
+        self._set_hvac_target(value, None)
 
     async def set_temperature(self, value: int) -> None:
         await self.send_command("t_temp", int(value))
@@ -288,15 +366,136 @@ class AehW4e1Device:
         await self.send_command("t_work_mode", int(value))
 
     async def set_hvac_mode(self, value: AcWorkMode) -> None:
-        """Turn on directly in the requested mode without an intermediate mode.
+        """Select the mode and request power-on."""
+        self._set_hvac_target(Power.ON, value)
 
-        Smart-1 firmware only honors one bitmap present-flag per write. Set the
-        mode first while still off, then power on; doing the reverse briefly
-        starts the unit in its previously stored mode.
-        """
-        await self.set_work_mode(value)
-        if self.get_power() != int(Power.ON):
-            await self.set_power(Power.ON)
+    def _set_hvac_target(
+        self, power: Power | None, mode: AcWorkMode | None, *, force: bool = False
+    ) -> None:
+        write = self._hvac_write
+        if power == Power.OFF:
+            self._cancel_preset_transition()
+        if (
+            power == Power.OFF
+            and write is not None
+            and (write.name, write.value) != ("t_power", Power.OFF)
+        ):
+            # OFF takes precedence over a start the module may still be processing.
+            self._reported_hvac.pop(write.name, None)
+            self._cancel_hvac_transition()
+            force = True
+        self._hvac_target = _HvacTarget(power, mode, self._command_order, force)
+        self._command_order += 1
+        self._advance_hvac_transition()
+        self._on_update("t_power", self.get_power())
+
+    def _next_hvac_write(self) -> tuple[str, int] | None:
+        """Plan one write using only the device's reported power and mode."""
+        target = self._hvac_target
+        if target is None:
+            return None
+        if target.mode is not None and (
+            target.force or self._reported_hvac.get("t_work_mode") != target.mode
+        ):
+            return "t_work_mode", int(target.mode)
+        if target.power is not None and (
+            target.force or self._reported_hvac.get("t_power") != target.power
+        ):
+            return "t_power", int(target.power)
+        return None
+
+    def _advance_hvac_transition(self) -> None:
+        # A newer request replaces the target, but the firmware can still be
+        # processing the last write. Replan once that write is confirmed.
+        if self._hvac_write is None and self._hvac_target is not None:
+            if self._next_hvac_write() is None:
+                self._hvac_target = None
+            else:
+                self._wake.set()
+
+    def _poll_hvac_command(self) -> dict:
+        """Serve either a write or its verification read, one command per poll."""
+        if (write := self._hvac_write) is not None:
+            return self._poll_write_confirmation(write)
+        if (next_write := self._next_hvac_write()) is None:
+            return {}
+
+        name, value = next_write
+        timeout = asyncio.get_running_loop().call_later(
+            HVAC_CONFIRMATION_TIMEOUT, self._expire_hvac_write
+        )
+        self._hvac_write = _ConfirmedWrite(name, value, timeout)
+        if self._hvac_target is not None:
+            self._hvac_target.force = False
+        return self._encode_write(name, value)
+
+    def _poll_write_confirmation(self, write: _ConfirmedWrite) -> dict:
+        now = time.monotonic()
+        if now >= write.next_retry and write.retries and write.reported is not None:
+            write.retries -= 1
+            write.next_retry = now + 30.0
+            write.next_read = 0.0
+            write.reported = None
+            return self._encode_write(write.name, write.value)
+        if now >= write.next_read:
+            write.next_read = now + self.config.keepalive_interval
+            name = write.name
+            if self.uses_control_value and name in BITMAP_PROPERTIES:
+                name = "t_control_value"
+            return self._read_property(name)
+        return {}
+
+    def _expire_hvac_write(self) -> None:
+        if (write := self._hvac_write) is not None:
+            _LOGGER.warning(
+                "%s: device did not confirm %s=%s", self.config.name, write.name, write.value
+            )
+            self._cancel_hvac_transition()
+            self._on_update("t_power", self.get_power())
+
+    def _cancel_hvac_transition(self) -> None:
+        if self._hvac_write is not None:
+            self._hvac_write.timeout.cancel()
+            self._hvac_write = None
+        self._hvac_target = None
+
+    def _handle_hvac_report(self, name: str, value: int) -> None:
+        if self.uses_control_value:
+            if name != "t_control_value" or value != self.get("t_control_value"):
+                return
+            control = SettingsBitmap(value)
+            reported = {field: control.get(field) for field in ("t_power", "t_work_mode")}
+        elif name in ("t_power", "t_work_mode"):
+            reported = {name: value}
+        else:
+            return
+        self._reported_hvac.update(reported)
+        if (write := self._hvac_write) is not None and reported.get(write.name) == write.value:
+            write.timeout.cancel()
+            self._hvac_write = None
+        self._advance_hvac_transition()
+
+    def _has_commands_to_send(self) -> bool:
+        if self._can_poll_command_queue():
+            return True
+        write = self._hvac_write if self._hvac_target is not None else self._preset_write
+        if write is None:
+            return self._hvac_target is not None or self._preset_target is not None
+        now = time.monotonic()
+        return now >= write.next_read or (
+            write.retries > 0 and write.reported is not None and now >= write.next_retry
+        )
+
+    def _can_poll_command_queue(self) -> bool:
+        if not self._commands:
+            return False
+        command = self._commands[0]
+        target = self._hvac_target or self._preset_target
+        return (
+            target is None
+            or command.priority == PRIORITY_STATUS
+            or command.order < target.order
+        )
 
     async def set_fan_speed(self, value: FanSpeed) -> None:
         await self.send_command("t_fan_speed", int(value))
@@ -307,83 +506,116 @@ class AehW4e1Device:
     async def set_fan_horizontal(self, value: AirFlow) -> None:
         await self.send_command("t_fan_leftright", int(value))
 
-    async def set_fan_mute(self, value: Quiet) -> None:
-        await self.send_command("t_fan_mute", int(value))
+    async def set_preset(self, preset: str) -> None:
+        """Show the selected preset while the module applies and confirms it."""
+        if preset != PRESET_NONE and preset not in PRESET_SETTINGS:
+            raise PropertyError(f'Unknown preset "{preset}"')
+        previous = self._preset_target
+        if previous is not None and preset == previous.preset:
+            return
+        unconfirmed = previous.unconfirmed if previous is not None else set()
+        if self._preset_write is not None:
+            # A write already handed to the device may still take effect.
+            # Include that property in the new plan and discard its retries.
+            unconfirmed.add(self._preset_write.name)
+        target = _PresetTarget(preset, self._command_order, unconfirmed)
+        if previous is None and self._next_preset_write(target) is None:
+            return
+        self._cancel_preset_transition()
+        self._preset_target = target
+        self._command_order += 1
+        self._advance_preset_transition()
+        self._on_update("preset_mode", self.get_preset())
 
-    async def set_eco(self, value: Economy) -> None:
-        await self.send_command("t_eco", int(value))
+    def _next_preset_write(self, target: _PresetTarget) -> tuple[str, int] | None:
+        setting = PRESET_SETTINGS.get(target.preset)
+        active_property = setting[0] if setting is not None else None
+        for name in PRESET_PROPERTIES:
+            if name != active_property and (self._reported_presets.get(name) or name in target.unconfirmed):
+                return name, 0
+        if setting is not None:
+            name, value = setting
+            if self._reported_presets.get(name) != value or name in target.unconfirmed:
+                return name, int(value)
+        return None
 
-    async def set_fast_heat_cold(self, value: FastColdHeat) -> None:
-        await self.send_command("t_temp_heatcold", int(value))
-        if value == FastColdHeat.ON:
-            # The module ignores conflicting settings while fast cool/heat is
-            # active; reset them, as the OEM app does.
-            await self.send_command("t_fan_speed", int(FanSpeed.AUTO))
-            await self.send_command("t_fan_mute", int(Quiet.OFF))
-            await self.send_command("t_sleep", int(SleepMode.STOP))
-            await self.send_command("t_temp_eight", int(EightHeat.OFF))
+    def _advance_preset_transition(self) -> None:
+        if self._preset_write is not None or (target := self._preset_target) is None:
+            return
+        if self._next_preset_write(target) is not None:
+            self._wake.set()
+            return
+        self._preset_target = None
+        if target.preset == "fast_heat_cool":
+            name, value = "t_fan_speed", int(FanSpeed.AUTO)
+            updater = self._make_optimistic_updater(name, value, use_bitmap=self.uses_control_value)
+            self._enqueue(PRIORITY_COMMAND, self._encode_write(name, value), updater)
 
-    async def set_sleep(self, value: SleepMode) -> None:
-        """Select/clear a sleep curve via the ``t_sleep`` property.
+    def _poll_preset_command(self) -> dict:
+        if self._preset_write is not None:
+            return self._poll_write_confirmation(self._preset_write)
+        if (target := self._preset_target) is None or (step := self._next_preset_write(target)) is None:
+            return {}
+        name, value = step
+        sleep_start = name == "t_sleep" and value != 0
+        timeout = asyncio.get_running_loop().call_later(
+            SLEEP_CONFIRMATION_TIMEOUT if sleep_start else HVAC_CONFIRMATION_TIMEOUT,
+            self._expire_preset_write,
+        )
+        self._preset_write = _ConfirmedWrite(name, value, timeout)
+        if sleep_start:
+            self._preset_write.next_retry = time.monotonic() + 10.0
+            self._preset_write.retries = 2
+        return self._encode_write(name, value)
 
-        On the Smart-1 firmware (and the AEH-W4E1 family in general) the
-        sleep curve is a property of its own: it is *not* part of the
-        ``t_control_value`` bitmap. Writing a bare ``t_control_value`` value
-        (0..4) does not move the curve and makes the module echo a
-        non-bitmap value, so ``t_sleep`` is the only correct channel for
-        both setting and clearing.
-        """
-        target = int(value)
-        updater = self._make_sleep_updater(target)
-        self._enqueue(PRIORITY_COMMAND, build_write_command("t_sleep", target), updater)
-        # Immediate optimistic update: the UI reflects the preset right away.
-        updater()
-        # The module can take tens of seconds to come back and poll: keep
-        # re-sending the write until the device confirms the target value.
-        self._schedule_sleep_confirmation(target)
+    def _expire_preset_write(self) -> None:
+        if (write := self._preset_write) is not None:
+            _LOGGER.warning(
+                "%s: device did not confirm %s=%s", self.config.name, write.name, write.value
+            )
+            self._cancel_preset_transition()
+            self._on_update("preset_mode", self.get_preset())
 
-    def _schedule_sleep_confirmation(self, target: int) -> None:
-        """Re-send the sleep write until the device confirms the target value."""
-        self._sleep_retry_target = target
-        self._sleep_retry_cancelled = False
-        if self._sleep_retry_task is not None:
-            self._sleep_retry_task.cancel()
-        self._sleep_retry_task = asyncio.create_task(self._sleep_retry_loop(target))
+    def _cancel_preset_transition(self) -> None:
+        if self._preset_write is not None:
+            self._preset_write.timeout.cancel()
+            self._preset_write = None
+        self._preset_target = None
 
-    async def _sleep_retry_loop(self, target: int) -> None:
-        # The firmware can ignore sleep writes for a while right after a
-        # sleep-set (verified on hardware), so retries span ~1.5 minutes.
-        # The task is cancelled as soon as a device datapoint confirms the
-        # target value; the optimistic state alone never counts as success.
-        try:
-            for delay in (10, 30, 50):
-                await asyncio.sleep(delay)
-                if self._sleep_retry_cancelled:
-                    return
-                _LOGGER.info(
-                    "%s: device has not confirmed t_sleep=%s yet, retrying",
-                    self.config.name,
-                    target,
-                )
-                self._enqueue(PRIORITY_COMMAND, build_write_command("t_sleep", target), None)
-        except asyncio.CancelledError:
-            raise
-
-    def _make_sleep_updater(self, value: int) -> Callable[[], None]:
-        def updater() -> None:
-            if self._properties.get("t_sleep") != value:
-                self._properties["t_sleep"] = value
-            self._on_update("t_sleep", value)
-
-        return updater
+    def _handle_preset_report(self, name: str, value: int) -> None:
+        if name == "t_control_value" and value == self.get(name):
+            bitmap = SettingsBitmap(value)
+            reported = {field: bitmap.get(field) for field in PRESET_PROPERTIES if field in BITMAP_PROPERTIES}
+        elif name in PRESET_PROPERTIES:
+            reported = {name: value}
+        else:
+            return
+        self._reported_presets.update(reported)
+        if (write := self._preset_write) is not None and write.name in reported:
+            write.reported = reported[write.name]
+            if write.reported == write.value:
+                write.timeout.cancel()
+                self._preset_write = None
+                if self._preset_target is not None:
+                    self._preset_target.unconfirmed.discard(write.name)
+        self._advance_preset_transition()
 
     async def set_backlight(self, value: int) -> None:
         await self.send_command("t_backlight", int(value))
 
     # ---------------------------------------------------------- LAN callbacks
 
+    def clear_command_peer(self, ip: str) -> None:
+        """Revoke polling at an address confirmed for another module."""
+        if self._command_peer == ip:
+            self._command_peer = None
+            self.last_contact = 0.0
+            self._set_available(False)
+
     def handle_peer_ip(self, ip: str, *, authenticated: bool = False) -> bool:
         """Learn a new IP and invalidate trust unless the change is authenticated."""
+        if authenticated:
+            self._command_peer = ip
         if ip and ip != self.config.host:
             _LOGGER.info(
                 "%s: device IP changed from %s to %s", self.config.name, self.config.host, ip
@@ -392,6 +624,7 @@ class AehW4e1Device:
             if not authenticated:
                 # A scanner result is useful for re-registration, but writes
                 # must wait until the module proves its identity cryptographically.
+                self._command_peer = None
                 self.last_contact = 0.0
                 self._set_available(False)
             self._last_reg = 0.0  # re-register at the new address promptly
@@ -412,39 +645,52 @@ class AehW4e1Device:
         if first_contact:
             self.queue_status_refresh()
 
-    def handle_key_exchange(self, key: dict) -> dict:
-        """Process a key_exchange request; returns our random_2/time_2 reply."""
+    def handle_key_exchange(self, key: dict, ip: str) -> dict:
+        """Start a session for the configured peer pending a signed datapoint."""
         reply = self.session.start_exchange(key)
-        self.mark_authenticated_contact()
+        self._command_peer = ip
+        self._last_key_exchange = time.monotonic()
+        self.last_contact = 0.0
+        if self._hvac_write is not None:
+            self._hvac_write.next_read = 0.0
+        if self._preset_write is not None:
+            self._preset_write.next_read = 0.0
+        self._set_available(False)
         _LOGGER.debug("%s: key exchange completed", self.config.name)
         return reply
 
     def handle_commands_request(self) -> dict:
         """Serve a commands.json poll: one queued command (or empty data).
 
-        Property writes are only served while the IP binding is trustworthy
-        (recently confirmed by an authenticated exchange); this prevents a
-        stale IP map from delivering a write to the wrong unit when several
-        devices share one server. Status polls are always safe to serve.
+        A read can elicit the first signed datapoint even if the module only
+        reports properties on request. Leave the queue intact until then.
         """
-        payload: dict = {}
-        if self._commands:
-            command = heapq.heappop(self._commands)
-            if "properties" in command.payload and not self.binding_is_trusted:
-                # Stale binding: hold writes back until the module re-authenticates.
-                heapq.heappush(self._commands, command)
-            else:
+        if not self.binding_is_trusted:
+            # Some modules expose power in the bitmap or as a separate property.
+            name = "t_control_value" if self._command_seq_no % 2 else "t_power"
+            payload = self._read_property(name)
+        else:
+            can_poll_queue = self._can_poll_command_queue()
+            earlier_write = can_poll_queue and self._commands[0].priority == PRIORITY_COMMAND
+            payload = {}
+            if not earlier_write:
+                if self._hvac_target is not None:
+                    payload = self._poll_hvac_command()
+                else:
+                    payload = self._poll_preset_command()
+            if not payload and can_poll_queue:
+                command = heapq.heappop(self._commands)
                 payload = command.payload
                 if command.updater:
                     command.updater()
-                for prop_wrapper in payload.get("properties", []):
-                    prop = prop_wrapper["property"]
-                    _LOGGER.info(
-                        "%s: command delivered to module: %s=%s",
-                        self.config.name,
-                        prop["name"],
-                        prop["value"],
-                    )
+        for prop_wrapper in payload.get("properties", []):
+            prop = prop_wrapper["property"]
+            _LOGGER.info(
+                "%s: command delivered to module: %s=%s",
+                self.config.name,
+                prop["name"],
+                prop["value"],
+            )
         self._command_seq_no += 1
         return {"seq_no": self._command_seq_no, "data": payload}
 
@@ -475,12 +721,9 @@ class AehW4e1Device:
                 name,
                 value,
             )
-        if name == "t_sleep" and value == self._sleep_retry_target:
-            self._sleep_retry_cancelled = True
-            if self._sleep_retry_task is not None:
-                self._sleep_retry_task.cancel()
-                self._sleep_retry_task = None
         self._apply_update(name, value)
+        self._handle_hvac_report(name, value)
+        self._handle_preset_report(name, value)
         return True
 
     def try_decrypt_update(self, payload: dict) -> dict | None:
@@ -489,6 +732,8 @@ class AehW4e1Device:
         Used by the LAN server to (re)attribute messages to devices when the
         source IP mapping may be stale.
         """
+        if self._last_key_exchange == 0:
+            return None
         try:
             return self.session.decrypt_message(payload)
         except Exception:  # noqa: BLE001 - wrong device simply fails to decrypt
@@ -518,11 +763,13 @@ class AehW4e1Device:
                         value,
                     )
                     return
+                changed = {
+                    key: item for key, item in decoded.items() if item != self._properties.get(key)
+                }
                 self._properties[name] = value
-                for decoded_name, decoded_value in decoded.items():
-                    if decoded_value != self._properties.get(decoded_name):
-                        self._properties[decoded_name] = decoded_value
-                        self._on_update(decoded_name, decoded_value)
+                self._properties.update(changed)
+                for decoded_name, decoded_value in changed.items():
+                    self._on_update(decoded_name, decoded_value)
             self._on_update(name, value)
             return
 
@@ -565,9 +812,9 @@ class AehW4e1Device:
         failures = 0
         while True:
             now = time.monotonic()
-            queue_size = len(self._commands)
+            has_commands = self._has_commands_to_send()
             due = (
-                queue_size > 0
+                has_commands
                 or not self.available
                 or now - self._last_reg >= self.config.keepalive_interval
             )
@@ -582,12 +829,15 @@ class AehW4e1Device:
                     pass
                 continue
 
-            notify = int(queue_size > 0)
-            # POST = fresh registration (resets a wedged LAN session on the
-            # module); PUT = keep-alive of a healthy, authenticated session.
-            # A module whose binding is not confirmed ignores identical PUTs,
-            # so it is always re-kicked with a POST until it key-exchanges.
-            method = "PUT" if (self.available and self.binding_is_trusted) else "POST"
+            trusted = self.binding_is_trusted
+            notify = int(has_commands or not trusted)
+            # Give a fresh exchange one keep-alive interval to return a signed
+            # datapoint before trying another POST, which resets the module's session.
+            awaiting_datapoint = (
+                self._command_peer is not None
+                and now - self._last_key_exchange < self.config.keepalive_interval
+            )
+            method = "PUT" if (self.available and trusted) or awaiting_datapoint else "POST"
             dsn_query = f"?dsn={self.config.dsn}" if self.config.dsn else ""
             url = f"http://{self.config.host}:{self.config.device_port}/local_reg.json{dsn_query}"
             body = {
@@ -619,7 +869,7 @@ class AehW4e1Device:
                         # While commands are pending, re-notify quickly so the
                         # module keeps polling; otherwise wait for the next
                         # keep-alive or an explicit wake-up.
-                        if len(self._commands) > 0:
+                        if self._has_commands_to_send():
                             await asyncio.sleep(0.2)
                         else:
                             try:

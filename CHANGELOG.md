@@ -5,6 +5,33 @@ project follows semantic versioning for published releases.
 
 ## [Unreleased]
 
+### Added
+
+- Offer Quiet as a climate preset.
+
+### Changed
+
+- Disable the display backlight switch by default when it is first registered.
+
+### Fixed
+
+- Restrict LAN key exchanges and command polls to the configured module's
+  address. Require a signed datapoint before marking the module available,
+  releasing queued writes, or saving a rediscovered address.
+- Keep the requested HVAC mode visible while the module confirms the HVAC
+  transition. Confirm each write before proceeding and skip the mode write
+  when the module already reports the requested mode.
+- Allow saving options with the advertised IP and scan network left blank.
+- Keep the requested preset visible while the module confirms the change.
+  Switch directly between sleep curves and recognize the lower fan speed
+  reported by Smart-1 when Quiet is active.
+- Show an unknown state for display and double-frequency switches until the
+  module reports their values.
+
+### Removed
+
+- The standalone silent-mode switch is replaced by the Quiet climate preset.
+
 ## [1.0.0] - 2026-11-14
 
 ### Added

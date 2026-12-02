@@ -65,6 +65,17 @@ class SleepMode(IntEnum):
     FOUR = 4
 
 
+PRESET_NONE = "none"
+PRESET_SETTINGS = {
+    "quiet": ("t_fan_mute", Quiet.ON),
+    "eco": ("t_eco", Economy.ON),
+    "fast_heat_cool": ("t_temp_heatcold", FastColdHeat.ON),
+    "eight_deg_heat": ("t_temp_eight", EightHeat.ON),
+    **{f"sleep_{int(mode)}": ("t_sleep", mode) for mode in SleepMode if mode != SleepMode.STOP},
+}
+PRESET_PROPERTIES = tuple(dict.fromkeys(name for name, _ in PRESET_SETTINGS.values()))
+
+
 class TemperatureUnit(IntEnum):
     CELSIUS = 0
     FAHRENHEIT = 1

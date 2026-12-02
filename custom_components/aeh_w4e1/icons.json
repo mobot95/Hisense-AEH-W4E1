@@ -18,6 +18,7 @@
           "preset_mode": {
             "default": "mdi:tune-variant",
             "state": {
+              "quiet": "mdi:volume-off",
               "eco": "mdi:leaf",
               "eight_deg_heat": "mdi:snowflake-thermometer",
               "fast_heat_cool": "mdi:weather-windy",
@@ -42,9 +43,6 @@
       },
       "double_frequency": {
         "default": "mdi:sine-wave"
-      },
-      "silent_mode": {
-        "default": "mdi:volume-off"
       }
     }
   },

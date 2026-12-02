@@ -75,16 +75,37 @@ def test_server_rebind_removes_stale_ip_and_unregisters_cleanly():
     assert server.device_count == 0
 
 
+def test_authenticated_rebind_revokes_previous_devices_polling_address():
+    server = LanServer(0)
+    old = _device("Bedroom", "192.0.2.30", 2)
+    new = _device("Studio", "192.0.2.40", 3)
+    server.register(old)
+    server.register(new)
+    server._bind_ip(old, "192.0.2.30")
+    old.mark_authenticated_contact()
+
+    server._bind_ip(new, "192.0.2.30")
+
+    assert old.command_peer is None
+    assert not old.binding_is_trusted
+    assert not old.available
+    assert new.command_peer == "192.0.2.30"
+
+
 async def test_bitmap_hvac_start_sets_mode_before_power():
     device = _device("Studio", "192.0.2.40", 3)
     initial = SettingsBitmap(0).with_field("t_work_mode", int(AcWorkMode.HEAT))
-    device._properties["t_control_value"] = initial.with_field("t_power", 0).raw
     device.last_contact = time.monotonic()
+    device.handle_property_update({
+        "seq_no": 1,
+        "data": {"name": "t_control_value", "value": initial.with_field("t_power", 0).raw},
+    })
 
     await device.set_hvac_mode(AcWorkMode.COOL)
 
-    assert device.pending_command_count == 2
+    assert device.pending_command_count == 1
     first = device.handle_commands_request()["data"]["properties"][0]["property"]["value"]
+    device.handle_property_update({"seq_no": 2, "data": {"name": "t_control_value", "value": first}})
     second = device.handle_commands_request()["data"]["properties"][0]["property"]["value"]
     assert SettingsBitmap(first).get("t_work_mode") == int(AcWorkMode.COOL)
     assert SettingsBitmap(first).get("t_power") == 0
@@ -94,6 +115,7 @@ async def test_bitmap_hvac_start_sets_mode_before_power():
     assert SettingsBitmap(second).get("t_power") == 1
     assert second & (1 << 5)
     assert not second & (1 << 8)
+    await device.stop()
 
 
 async def test_legacy_hvac_start_sets_mode_before_power():
@@ -103,6 +125,8 @@ async def test_legacy_hvac_start_sets_mode_before_power():
     await device.set_hvac_mode(AcWorkMode.COOL)
 
     first = device.handle_commands_request()["data"]["properties"][0]["property"]
+    device.handle_property_update({"seq_no": 1, "data": {"name": "t_work_mode", "value": 2}})
     second = device.handle_commands_request()["data"]["properties"][0]["property"]
     assert (first["name"], first["value"]) == ("t_work_mode", int(AcWorkMode.COOL))
     assert (second["name"], second["value"]) == ("t_power", 1)
+    await device.stop()

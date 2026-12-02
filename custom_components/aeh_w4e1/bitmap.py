@@ -48,8 +48,11 @@ class _Field:
         return ((1 << (self.value_bits + 1)) - 1) << self.shift
 
     def read(self, bitmap: int):
-        raw = (bitmap >> (self.shift + 1)) & ((1 << self.value_bits) - 1)
+        raw = self.read_raw(bitmap)
         return raw if self.enum is int else self.enum(raw)
+
+    def read_raw(self, bitmap: int) -> int:
+        return (bitmap >> (self.shift + 1)) & ((1 << self.value_bits) - 1)
 
     def write(self, bitmap: int, value) -> int:
         encoded = ((int(value) << 1) | 1) << self.shift
@@ -87,11 +90,18 @@ class SettingsBitmap:
     def raw(self) -> int:
         return self._raw
 
-    def get(self, property_name: str):
+    def get(self, property_name: str) -> int:
         """Decode one field; plain ints are returned for the temperature."""
         field = _FIELDS_BY_PROPERTY[property_name]
-        value = field.read(self._raw)
-        return value if field.enum is int else int(value)
+        if (
+            property_name == "t_fan_speed"
+            and field.read_raw(self._raw) == 1
+            and _FIELDS_BY_PROPERTY["t_fan_mute"].read(self._raw) == Quiet.ON
+        ):
+            # Smart-1 reports the effective Quiet speed as 1. The manual
+            # lower speed is still written as FanSpeed.LOWER (5).
+            return int(FanSpeed.LOWER)
+        return int(field.read(self._raw))
 
     def with_field(self, property_name: str, value) -> "SettingsBitmap":
         """Return a new bitmap with a single field updated.
@@ -105,4 +115,4 @@ class SettingsBitmap:
 
     def to_properties(self) -> dict[str, int]:
         """Decode every field into `{property_name: int_value}`."""
-        return {field.property_name: int(field.read(self._raw)) for field in _FIELDS}
+        return {field.property_name: self.get(field.property_name) for field in _FIELDS}

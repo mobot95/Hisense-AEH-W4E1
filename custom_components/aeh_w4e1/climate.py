@@ -8,8 +8,6 @@ Maps the device's full feature set onto HA's climate model:
     (t_temp_eight), sleep curves 1-4 (t_sleep)
 """
 
-import logging
-
 from homeassistant.components.climate import (
     ClimateEntity,
     ClimateEntityFeature,
@@ -31,17 +29,13 @@ from .const import (
 from .device import AehW4e1Device
 from .entity import AehW4e1Base, device_unique_id
 from .protocol import (
+    PRESET_NONE,
+    PRESET_SETTINGS,
     AcWorkMode,
     AirFlow,
-    Economy,
-    EightHeat,
     FanSpeed,
-    FastColdHeat,
     Power,
-    SleepMode,
 )
-
-_LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 0
 
@@ -80,25 +74,6 @@ SWING_OFF = "off"
 SWING_MODES = [SWING_OFF, SWING_ON]  # vertical louver (t_fan_power)
 SWING_HORIZONTAL_MODES = [SWING_OFF, SWING_ON]  # horizontal louver (t_fan_leftright)
 
-PRESET_NONE = "none"
-PRESET_ECO = "eco"
-PRESET_FAST_HEAT_COOL = "fast_heat_cool"
-PRESET_EIGHT_HEAT = "eight_deg_heat"
-SLEEP_PRESETS = {
-    SleepMode.ONE: "sleep_1",
-    SleepMode.TWO: "sleep_2",
-    SleepMode.THREE: "sleep_3",
-    SleepMode.FOUR: "sleep_4",
-}
-SLEEP_BY_PRESET = {preset: mode for mode, preset in SLEEP_PRESETS.items()}
-PRESET_MODES = [
-    PRESET_NONE,
-    PRESET_ECO,
-    PRESET_FAST_HEAT_COOL,
-    PRESET_EIGHT_HEAT,
-    *SLEEP_PRESETS.values(),
-]
-
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -118,7 +93,7 @@ class AehW4e1Climate(AehW4e1Base, ClimateEntity):
     _attr_fan_modes = list(FAN_MODES)
     _attr_swing_modes = SWING_MODES
     _attr_swing_horizontal_modes = SWING_HORIZONTAL_MODES
-    _attr_preset_modes = PRESET_MODES
+    _attr_preset_modes = [PRESET_NONE, *PRESET_SETTINGS]
     _attr_precision = PRECISION_WHOLE
     _attr_target_temperature_step = 1
     _attr_translation_key = "ac"
@@ -185,6 +160,8 @@ class AehW4e1Climate(AehW4e1Base, ClimateEntity):
 
     @property
     def fan_mode(self) -> str | None:
+        if self.preset_mode == "quiet":
+            return FAN_MODE_BY_SPEED[FanSpeed.LOWER]
         try:
             return FAN_MODE_BY_SPEED.get(FanSpeed(self._device.get_fan_speed()))
         except ValueError:
@@ -201,18 +178,8 @@ class AehW4e1Climate(AehW4e1Base, ClimateEntity):
         return SWING_ON if horizontal else SWING_OFF
 
     @property
-    def preset_mode(self) -> str | None:
-        if int(self._device.get("t_eco") or 0) == int(Economy.ON):
-            return PRESET_ECO
-        if int(self._device.get("t_temp_heatcold") or 0) == int(FastColdHeat.ON):
-            return PRESET_FAST_HEAT_COOL
-        if int(self._device.get("t_temp_eight") or 0) == int(EightHeat.ON):
-            return PRESET_EIGHT_HEAT
-        try:
-            sleep = SleepMode(int(self._device.get("t_sleep") or 0))
-        except ValueError:
-            return PRESET_NONE
-        return SLEEP_PRESETS.get(sleep, PRESET_NONE)
+    def preset_mode(self) -> str:
+        return self._device.get_preset()
 
     # --------------------------------------------------------------- commands
 
@@ -240,31 +207,4 @@ class AehW4e1Climate(AehW4e1Base, ClimateEntity):
         await self._device.set_fan_horizontal(value)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        current = self.preset_mode
-        _LOGGER.info(
-            "%s: preset requested '%s' (current '%s', t_sleep=%s)",
-            self._device.config.name,
-            preset_mode,
-            current,
-            self._device.get("t_sleep"),
-        )
-        if preset_mode == current:
-            return
-        # Clear whichever special mode is currently active.
-        if current == PRESET_ECO:
-            await self._device.set_eco(Economy.OFF)
-        elif current == PRESET_FAST_HEAT_COOL:
-            await self._device.set_fast_heat_cold(FastColdHeat.OFF)
-        elif current == PRESET_EIGHT_HEAT:
-            await self._device.send_command("t_temp_eight", int(EightHeat.OFF))
-        elif current in SLEEP_BY_PRESET:
-            await self._device.set_sleep(SleepMode.STOP)
-
-        if preset_mode == PRESET_ECO:
-            await self._device.set_eco(Economy.ON)
-        elif preset_mode == PRESET_FAST_HEAT_COOL:
-            await self._device.set_fast_heat_cold(FastColdHeat.ON)
-        elif preset_mode == PRESET_EIGHT_HEAT:
-            await self._device.send_command("t_temp_eight", int(EightHeat.ON))
-        elif (sleep := SLEEP_BY_PRESET.get(preset_mode)) is not None:
-            await self._device.set_sleep(sleep)
+        await self._device.set_preset(preset_mode)

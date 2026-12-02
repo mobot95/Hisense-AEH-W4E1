@@ -102,20 +102,22 @@ The main climate entity provides:
 
 - off, fan-only, heat, cool, dry and auto modes;
 - target and room temperature;
-- auto, quiet, low, medium, high and maximum fan speeds;
+- auto, lower, low, medium, high and maximum fan speeds;
 - independent vertical and horizontal swing controls;
-- Eco, fast heat/cool, 8 °C heat and sleep curves 1–4.
+- Quiet, Eco, fast heat/cool, 8 °C heat and sleep curves 1–4.
 
 Additional entities include:
 
-- display backlight and silent-mode switches;
-- display-power and double-frequency switches, disabled by default;
+- display backlight, display-power and double-frequency switches, all disabled
+  by default because their effects have not been verified on the supported hardware;
 - humidity and room-temperature sensors;
 - voltage and electricity diagnostics, disabled by default;
 - filter-cleaning and aggregate fault binary sensors.
 
 The implementation supports both individual `t_*` properties and firmware
 that combines its main settings in the `t_control_value` bitmap.
+The LAN dimmer property can differ from the physical display state after the
+remote control's DIMMER button is used.
 
 ## Installation
 
@@ -162,12 +164,13 @@ entries use the same server-port option.
 
 ## Network recovery and known limits
 
-- A command is not released from the queue until the source address has been
-  confirmed by a valid encrypted exchange.
+- The LAN server accepts key exchanges and command polls from the configured
+  module's IP. A verified signed datapoint confirms availability and unlocks
+  queued writes.
 - After repeated registration failures, an entry created through the cloud
   flow is searched by MAC address. Scans are retried while the device remains
-  unreachable. A newly learned IP is persisted only after the module
-  authenticates at that address.
+  unreachable. A newly learned IP is saved after the server verifies a signed
+  datapoint from that address.
 - Manual entries do not contain a MAC address, so they cannot be relocated by
   MAC. Give those units a DHCP reservation or use **Reconfigure** after an IP
   change.
@@ -233,9 +236,9 @@ entry again through the one-time cloud flow).
 ### Sleep does not change immediately
 
 Sleep curves use the separate `t_sleep` property even on bitmap-capable
-firmware. Some firmware confirms that write slowly, so the integration retries
-it for about 90 seconds and stops as soon as the module reports the requested
-curve.
+firmware. The dashboard keeps the selected curve visible while the module
+confirms it. If the module still reports a different curve, the integration
+retries the current selection within a 90-second window.
 
 Diagnostics are available from the integration menu. LAN keys, key IDs, IPs,
 MAC addresses, DSNs and network options are redacted.
