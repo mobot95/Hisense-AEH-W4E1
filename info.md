@@ -11,15 +11,16 @@ module and property set have been reported.
 
 - Local encrypted control after the LAN key has been obtained.
 - Push updates for remote-control changes.
-- HVAC modes, temperature, fan, two-axis swing, Eco, fast heat/cool, 8 °C heat
-  and four sleep curves.
+- HVAC modes, temperature, fan, two-axis swing and climate presets for Quiet,
+  Eco, fast heat/cool, 8 °C heat and four sleep curves.
 - One-time cloud key retrieval for the app profiles listed in the README, or
   fully manual setup when the key is already known.
 - Diagnostics, repair issues and MAC-based address recovery for cloud-created
   entries.
 
-Version 1.0.0 targets Home Assistant 2026.11. Read the
-[full README](README.md) and the [setup guide](docs/GETTING_STARTED.md).
+Requires **Home Assistant 2026.10 or newer**. For setup and upgrading, see the
+[README](README.md), [setup guide](docs/GETTING_STARTED.md) and
+[changelog](CHANGELOG.md).
 
 This custom integration is not officially rated Gold or Platinum on the Home
 Assistant Integration Quality Scale; it follows those practices where they apply

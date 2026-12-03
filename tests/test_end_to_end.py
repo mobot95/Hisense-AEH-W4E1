@@ -415,6 +415,27 @@ async def test_signed_datapoint_restores_routing_after_a_runtime_address_change(
         await runner.cleanup()
 
 
+async def test_rekey_accepts_the_modules_restarted_datapoint_sequence():
+    server, runner, server_port = await _start_lan_server()
+    device = _make_device(server_port, 80)
+    server.register(device)
+    module = FakeAcModule(server_port)
+    try:
+        async with ClientSession() as session:
+            module._session = session
+            await module._key_exchange()
+            module._updates_seq = 8
+            await module.push_property("t_power", 0)
+
+            await module._key_exchange()
+            module._updates_seq = 0
+            await module.push_property("t_power", 1)
+            assert device.available
+            assert device.get_power() == Power.ON
+    finally:
+        await runner.cleanup()
+
+
 async def test_property_update_with_bad_signature_rejected():
     server, runner, server_port = await _start_lan_server()
     module = FakeAcModule(server_port)

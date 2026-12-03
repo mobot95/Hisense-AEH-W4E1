@@ -88,7 +88,8 @@ class _HvacTarget:
 
 @dataclass
 class _PresetTarget:
-    preset: str
+    preset: str | None
+    settings: dict[str, int]
     order: int
     unconfirmed: set[str]
 
@@ -149,6 +150,7 @@ class AehW4e1Device:
         self._command_peer: str | None = None
         self._last_key_exchange = 0.0
         self._last_reg = 0.0
+        self._rediscover_after: float | None = None
         self._local_ip = config.local_ip
         self._wake = asyncio.Event()
         self._hvac_target: _HvacTarget | None = None
@@ -238,10 +240,15 @@ class AehW4e1Device:
         )
 
     def get_preset(self) -> str:
-        if self._preset_target is not None:
-            return self._preset_target.preset
+        target = self._preset_target
+        if target is not None and target.preset is not None:
+            return target.preset
+        requested = target.settings if target is not None else {}
         return next(
-            (preset for preset, (name, value) in PRESET_SETTINGS.items() if self.get(name) == value),
+            (
+                preset for preset, (name, value) in PRESET_SETTINGS.items()
+                if requested.get(name, self.get(name)) == value
+            ),
             PRESET_NONE,
         )
 
@@ -295,14 +302,14 @@ class AehW4e1Device:
         if name == "t_work_mode":
             self._set_hvac_target(None, AcWorkMode(typed_value), force=True)
             return
+        if name in PRESET_PROPERTIES:
+            self._set_preset_target(None, (name, typed_value))
+            return
         if name == "t_control_value":
             self._cancel_hvac_transition()
             self._reported_hvac.clear()
             self._cancel_preset_transition()
             self._reported_presets.clear()
-        elif name in PRESET_PROPERTIES:
-            self._cancel_preset_transition()
-            self._reported_presets.pop(name, None)
         use_bitmap = self.uses_control_value and name in BITMAP_PROPERTIES
         updater = self._make_optimistic_updater(name, typed_value, use_bitmap=use_bitmap)
         self._enqueue(PRIORITY_COMMAND, self._encode_write(name, typed_value), updater)
@@ -495,6 +502,7 @@ class AehW4e1Device:
             target is None
             or command.priority == PRIORITY_STATUS
             or command.order < target.order
+            or (self._hvac_target is None and self._preset_write is not None)
         )
 
     async def set_fan_speed(self, value: FanSpeed) -> None:
@@ -510,31 +518,46 @@ class AehW4e1Device:
         """Show the selected preset while the module applies and confirms it."""
         if preset != PRESET_NONE and preset not in PRESET_SETTINGS:
             raise PropertyError(f'Unknown preset "{preset}"')
+        self._set_preset_target(preset, PRESET_SETTINGS.get(preset))
+
+    def _set_preset_target(self, preset: str | None, setting: tuple[str, int] | None) -> None:
         previous = self._preset_target
-        if previous is not None and preset == previous.preset:
-            return
-        unconfirmed = previous.unconfirmed if previous is not None else set()
-        if self._preset_write is not None:
-            # A write already handed to the device may still take effect.
-            # Include that property in the new plan and discard its retries.
-            unconfirmed.add(self._preset_write.name)
-        target = _PresetTarget(preset, self._command_order, unconfirmed)
-        if previous is None and self._next_preset_write(target) is None:
-            return
-        self._cancel_preset_transition()
-        self._preset_target = target
-        self._command_order += 1
+        if previous is not None and previous.preset is None and preset is None and setting is not None:
+            name, value = setting
+            if previous.settings.get(name) == value:
+                return
+            # Raw writes for separate properties retain their order. A newer
+            # value for the same property replaces only that write.
+            previous.settings[name] = value
+            if self._preset_write is not None and self._preset_write.name == name:
+                previous.unconfirmed.add(name)
+                self._cancel_preset_write()
+        else:
+            if previous is not None and preset == previous.preset:
+                return
+            unconfirmed = previous.unconfirmed.copy() if previous is not None else set()
+            if self._preset_write is not None:
+                # A write already handed to the device may still take effect.
+                unconfirmed.add(self._preset_write.name)
+            settings = dict([setting]) if setting is not None else {}
+            target = _PresetTarget(preset, settings, self._command_order, unconfirmed)
+            if previous is None and self._next_preset_write(target) is None:
+                return
+            self._cancel_preset_transition()
+            self._preset_target = target
+            self._command_order += 1
         self._advance_preset_transition()
         self._on_update("preset_mode", self.get_preset())
 
     def _next_preset_write(self, target: _PresetTarget) -> tuple[str, int] | None:
-        setting = PRESET_SETTINGS.get(target.preset)
-        active_property = setting[0] if setting is not None else None
+        if target.preset is None:
+            return next(iter(target.settings.items()), None)
         for name in PRESET_PROPERTIES:
-            if name != active_property and (self._reported_presets.get(name) or name in target.unconfirmed):
+            if name not in target.settings and (
+                self._reported_presets.get(name) or name in target.unconfirmed
+            ):
                 return name, 0
-        if setting is not None:
-            name, value = setting
+        for name, value in target.settings.items():
             if self._reported_presets.get(name) != value or name in target.unconfirmed:
                 return name, int(value)
         return None
@@ -557,7 +580,7 @@ class AehW4e1Device:
         if (target := self._preset_target) is None or (step := self._next_preset_write(target)) is None:
             return {}
         name, value = step
-        sleep_start = name == "t_sleep" and value != 0
+        sleep_start = target.preset is not None and name == "t_sleep" and value != 0
         timeout = asyncio.get_running_loop().call_later(
             SLEEP_CONFIRMATION_TIMEOUT if sleep_start else HVAC_CONFIRMATION_TIMEOUT,
             self._expire_preset_write,
@@ -573,13 +596,24 @@ class AehW4e1Device:
             _LOGGER.warning(
                 "%s: device did not confirm %s=%s", self.config.name, write.name, write.value
             )
-            self._cancel_preset_transition()
+            target = self._preset_target
+            if target is not None and target.preset is None:
+                # Failure of one raw write does not invalidate the other properties.
+                self._cancel_preset_write()
+                target.settings.pop(write.name, None)
+                target.unconfirmed.add(write.name)
+                self._advance_preset_transition()
+            else:
+                self._cancel_preset_transition()
             self._on_update("preset_mode", self.get_preset())
 
-    def _cancel_preset_transition(self) -> None:
+    def _cancel_preset_write(self) -> None:
         if self._preset_write is not None:
             self._preset_write.timeout.cancel()
             self._preset_write = None
+
+    def _cancel_preset_transition(self) -> None:
+        self._cancel_preset_write()
         self._preset_target = None
 
     def _handle_preset_report(self, name: str, value: int) -> None:
@@ -594,10 +628,11 @@ class AehW4e1Device:
         if (write := self._preset_write) is not None and write.name in reported:
             write.reported = reported[write.name]
             if write.reported == write.value:
-                write.timeout.cancel()
-                self._preset_write = None
-                if self._preset_target is not None:
-                    self._preset_target.unconfirmed.discard(write.name)
+                self._cancel_preset_write()
+                if (target := self._preset_target) is not None:
+                    target.unconfirmed.discard(write.name)
+                    if target.preset is None:
+                        target.settings.pop(write.name, None)
         self._advance_preset_transition()
 
     async def set_backlight(self, value: int) -> None:
@@ -626,6 +661,7 @@ class AehW4e1Device:
                 # must wait until the module proves its identity cryptographically.
                 self._command_peer = None
                 self.last_contact = 0.0
+                self._rediscover_after = None
                 self._set_available(False)
             self._last_reg = 0.0  # re-register at the new address promptly
             self._wake.set()
@@ -641,6 +677,7 @@ class AehW4e1Device:
         """
         first_contact = self.last_contact == 0
         self.last_contact = time.monotonic()
+        self._rediscover_after = None
         self._set_available(True)
         if first_contact:
             self.queue_status_refresh()
@@ -648,6 +685,7 @@ class AehW4e1Device:
     def handle_key_exchange(self, key: dict, ip: str) -> dict:
         """Start a session for the configured peer pending a signed datapoint."""
         reply = self.session.start_exchange(key)
+        self._updates_seq_no = 0
         self._command_peer = ip
         self._last_key_exchange = time.monotonic()
         self.last_contact = 0.0
@@ -671,7 +709,12 @@ class AehW4e1Device:
             payload = self._read_property(name)
         else:
             can_poll_queue = self._can_poll_command_queue()
-            earlier_write = can_poll_queue and self._commands[0].priority == PRIORITY_COMMAND
+            target = self._hvac_target or self._preset_target
+            earlier_write = (
+                can_poll_queue
+                and self._commands[0].priority == PRIORITY_COMMAND
+                and (target is None or self._commands[0].order < target.order)
+            )
             payload = {}
             if not earlier_write:
                 if self._hvac_target is not None:
@@ -861,6 +904,16 @@ class AehW4e1Device:
                         # callback in the opposite direction.
                         if not self.binding_is_trusted:
                             self._set_available(False)
+                            if self._rediscover_after is None:
+                                self._rediscover_after = (
+                                    self._last_reg + MAX_FAILURES * self.config.keepalive_interval
+                                )
+                            elif self._last_reg >= self._rediscover_after:
+                                self._on_lost()
+                                self._rediscover_after = (
+                                    self._last_reg
+                                    + REDISCOVERY_FAILURE_INTERVAL * self.config.keepalive_interval
+                                )
                         # Heartbeat: entities re-evaluate on every successful
                         # registration, so a transient error can never leave
                         # them stuck in "unavailable".

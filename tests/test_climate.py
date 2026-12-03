@@ -166,6 +166,98 @@ async def test_switching_sleep_curves_ignores_a_stale_off_report():
     assert climate.preset_mode == "none"
 
 
+async def test_temperature_does_not_wait_for_sleep_confirmation():
+    climate, device = _climate()
+    _prime_hvac(device, bitmap=False, mode=AcWorkMode.HEAT)
+    try:
+        await climate.async_set_preset_mode("sleep_1")
+        device.handle_commands_request()  # Set the sleep curve.
+        await climate.async_set_temperature(temperature=23)
+        command = device.handle_commands_request()["data"]["cmds"][0]["cmd"]
+        assert command["resource"] == "property.json?name=t_sleep"
+        write = device.handle_commands_request()["data"]["properties"][0]["property"]
+        assert (write["name"], write["value"]) == ("t_temp", 23)
+        assert climate.preset_mode == "sleep_1"
+    finally:
+        await device.stop()
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+async def test_none_supersedes_a_raw_eco_write(delivered):
+    climate, device = _climate()
+    _prime_hvac(device, bitmap=False, mode=AcWorkMode.HEAT)
+    _report_hvac(device, "t_eco", 0, seq=1)
+    try:
+        await device.send_command("t_eco", "ON")
+        assert climate.preset_mode == "eco"
+        if delivered:
+            write = device.handle_commands_request()["data"]["properties"][0]["property"]
+            assert (write["name"], write["value"]) == ("t_eco", 1)
+
+        await climate.async_set_preset_mode("none")
+        assert climate.preset_mode == "none"
+        result = device.handle_commands_request()["data"]
+        if delivered:
+            write = result["properties"][0]["property"]
+            assert (write["name"], write["value"]) == ("t_eco", 0)
+            _report_hvac(device, "t_eco", 0, seq=2)
+        else:
+            assert result == {}
+        assert device.pending_command_count == 0
+    finally:
+        await device.stop()
+
+
+async def test_raw_quiet_write_leaves_other_preset_properties_alone():
+    climate, device = _climate()
+    _prime_hvac(device, bitmap=False, mode=AcWorkMode.HEAT)
+    _report_hvac(device, "t_eco", 1, seq=1)
+    try:
+        await device.send_command("t_fan_mute", "ON")
+        assert climate.preset_mode == "quiet"
+        write = device.handle_commands_request()["data"]["properties"][0]["property"]
+        assert (write["name"], write["value"]) == ("t_fan_mute", 1)
+        _report_hvac(device, "t_fan_mute", 1, seq=2)
+        assert device.handle_commands_request()["data"] == {}
+        assert device.get("t_eco") == 1
+    finally:
+        await device.stop()
+
+
+async def test_two_raw_preset_properties_are_delivered_in_order():
+    _, device = _climate()
+    _prime_hvac(device, bitmap=False, mode=AcWorkMode.HEAT)
+    try:
+        await device.send_command("t_eco", "ON")
+        await device.send_command("t_fan_mute", "ON")
+        for seq, property_name in enumerate(("t_eco", "t_fan_mute"), 1):
+            write = device.handle_commands_request()["data"]["properties"][0]["property"]
+            assert (write["name"], write["value"]) == (property_name, 1)
+            _report_hvac(device, property_name, 1, seq=seq)
+        assert device.pending_command_count == 0
+    finally:
+        await device.stop()
+
+
+async def test_unconfirmed_raw_preset_write_preserves_the_next_property():
+    _, device = _climate()
+    _prime_hvac(device, bitmap=False, mode=AcWorkMode.HEAT)
+    try:
+        await device.send_command("t_eco", "ON")
+        await device.send_command("t_fan_mute", "ON")
+        write = device.handle_commands_request()["data"]["properties"][0]["property"]
+        assert (write["name"], write["value"]) == ("t_eco", 1)
+
+        device._expire_preset_write()
+
+        write = device.handle_commands_request()["data"]["properties"][0]["property"]
+        assert (write["name"], write["value"]) == ("t_fan_mute", 1)
+        _report_hvac(device, "t_fan_mute", 1, seq=1)
+        assert device.pending_command_count == 0
+    finally:
+        await device.stop()
+
+
 async def test_quiet_selection_clears_an_eco_flag_that_is_also_active():
     climate, device = _climate()
     _prime_hvac(device, bitmap=False, mode=AcWorkMode.HEAT)

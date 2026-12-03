@@ -263,11 +263,15 @@ async def _async_rediscover(hass: HomeAssistant, device: AehW4e1Device) -> None:
     network = _scan_config(hass)
     if network is None or not device.config.mac:
         return
+    previous_host = device.config.host
+    previous_contact = device.last_contact
     session = async_get_clientsession(hass)
     _LOGGER.info("%s: unreachable, scanning %s for its MAC", device.config.name, network)
     try:
         found = await scan_subnet(session, network, known_macs=None)
     except (OSError, asyncio.TimeoutError, ValueError):
+        return
+    if device.config.host != previous_host or device.last_contact > previous_contact:
         return
     target_mac = device.config.mac.lower()
     match = None
@@ -290,6 +294,8 @@ async def _async_rediscover(hass: HomeAssistant, device: AehW4e1Device) -> None:
 
 def _schedule_rediscovery(hass: HomeAssistant, device: AehW4e1Device) -> None:
     """Run at most one subnet scan per device at a time."""
+    if not device.config.mac:
+        return
     tasks: dict[int, asyncio.Task] = _get_store(hass)["rediscovery_tasks"]
     key = id(device)
     current = tasks.get(key)
@@ -390,12 +396,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await _async_stop_server_if_idle(hass, requested_port)
         raise
 
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
-
-
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

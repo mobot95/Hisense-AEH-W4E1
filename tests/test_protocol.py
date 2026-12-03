@@ -1,9 +1,12 @@
 """Focused regression tests for command conversion and device identity."""
 
+import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from custom_components.aeh_w4e1 import device as device_module
 from custom_components.aeh_w4e1.ayla_cloud import APP_LABELS, SECRET_MAP
 from custom_components.aeh_w4e1.bitmap import SettingsBitmap
 from custom_components.aeh_w4e1.device import AehW4e1Device, DeviceConfig
@@ -49,6 +52,59 @@ def test_untrusted_ip_change_invalidates_binding():
     assert device.config.host == "192.0.2.20"
     assert device.last_contact == 0
     assert device.available is False
+
+
+@pytest.mark.parametrize("contact_at", [None, 3])
+async def test_accepted_registrations_trigger_rediscovery_only_without_confirmation(
+    monkeypatch, contact_at
+):
+    device = _device("Studio", "192.0.2.10", 1)
+    interval = 0.01
+    device.config.keepalive_interval = interval
+    device.config.mac = "02:00:00:00:00:01"
+    first_registration = None
+    registrations = 0
+    losses: list[float] = []
+
+    class Accepted:
+        status = 202
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    def request(*_args, **_kwargs):
+        nonlocal first_registration, registrations
+        if registrations >= device_module.MAX_FAILURES * 2:
+            raise asyncio.CancelledError
+        if first_registration is None:
+            first_registration = time.monotonic()
+        registrations += 1
+        if registrations == contact_at:
+            device.mark_authenticated_contact()
+        return Accepted()
+
+    monkeypatch.setattr(device, "queue_status_refresh", lambda: None)
+    device._session = SimpleNamespace(request=request)
+    device.set_callbacks(lambda *_: None, lambda *_: None, lambda: losses.append(time.monotonic()))
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(device._keepalive_loop(), timeout=3)
+
+    if contact_at is None:
+        assert first_registration is not None
+        assert losses
+        assert losses[0] - first_registration >= device_module.MAX_FAILURES * interval
+        assert all(
+            later - earlier >= device_module.REDISCOVERY_FAILURE_INTERVAL * interval
+            for earlier, later in zip(losses, losses[1:])
+        )
+        assert not device.available
+    else:
+        assert losses == []
+        assert device.available
 
 
 def test_server_rebind_removes_stale_ip_and_unregisters_cleanly():

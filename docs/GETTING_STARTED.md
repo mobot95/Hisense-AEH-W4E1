@@ -5,6 +5,7 @@ of cloud profiles, entities, options and limitations.
 
 ## Before installing
 
+- Use Home Assistant 2026.10 or newer.
 - Confirm the air conditioner uses an AEH-W4E1-family legacy Ayla LAN module.
   The hardware-verified model for this project is the **Hisense TQ25XE0CG**.
 - Pair the unit to its OEM mobile app if you plan to retrieve the LAN key with
@@ -45,8 +46,8 @@ Repeat the flow for each additional air conditioner.
 
 ## First verification
 
-After the encrypted callback succeeds, the climate entity should become
-available. Check these items before changing options:
+The climate entity becomes available after Home Assistant verifies a signed
+update from the module. Check these items before changing options.
 
 1. Power and mode from Home Assistant reach the physical unit.
 2. A change made with the remote appears in Home Assistant.
@@ -58,3 +59,15 @@ If the entity remains unavailable, the usual cause is the reverse connection:
 the module can answer Home Assistant on port 80 but cannot reach the advertised
 Home Assistant IP/server port. Set a fixed port and advertised IPv4 address in
 the integration options when firewall or VLAN rules require them.
+
+Leave **Network for targeted scans** blank for automatic subnet selection. Use
+an IPv4 CIDR override when the manual scan action or recovery of an existing
+unit needs to search a different subnet.
+
+## Updating from 1.0.0
+
+Quiet is now a climate preset. When migrating a dashboard or automation,
+replace the **Silent mode** switch with the climate entity's preset control.
+For action names and the full list of changes, see the
+[README upgrade notes](../README.md#upgrade-to-101) and
+[changelog](../CHANGELOG.md#101).
