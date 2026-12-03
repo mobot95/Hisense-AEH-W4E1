@@ -5,7 +5,13 @@ project follows semantic versioning for published releases.
 
 ## [Unreleased]
 
-## [1.0.1]
+## [1.0.1] - 2026-12-03
+
+### Removed
+
+- Remove the standalone **Silent mode** switch from the entity registry.
+  Update dashboards and automations that use it to target the climate entity
+  with `climate.set_preset_mode` and `preset_mode: quiet`.
 
 ### Added
 
@@ -37,12 +43,6 @@ project follows semantic versioning for published releases.
   configured units by MAC when registration succeeds without an authenticated
   callback, and keep the active session and queued commands when saving the
   confirmed new address.
-
-### Removed
-
-- Remove the standalone **Silent mode** switch from the entity registry.
-  Update dashboards and automations that use it to target the climate entity
-  with `climate.set_preset_mode` and `preset_mode: quiet`.
 
 ### Security
 
