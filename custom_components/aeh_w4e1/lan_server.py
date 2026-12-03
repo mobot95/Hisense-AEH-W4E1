@@ -6,17 +6,20 @@ Endpoints (Ayla LAN mode):
   - POST /local_lan/property/datapoint.json (module pushes updates)
         plus /ack and /node/ variants.
 
-Devices are matched primarily by `lanip_key_id` at key exchange (the
-authoritative identity), secondarily by source IP, and finally — for
-datapoint pushes — by attempting decryption with each registered device's
-session keys, which re-binds the IP map when modules have swapped addresses.
+Key exchanges select a device by key ID and require its configured source
+address. Command polls use the peer address of the current session. Signed
+datapoints authenticate the device and can re-bind the IP map when modules
+have swapped addresses.
 The server itself is Home Assistant-free and testable standalone; the
 integration binds it to a port chosen per the port policy (OS-assigned by
 default) and wires the callbacks to the issue registry.
 """
 
+import asyncio
 import logging
+import socket
 from collections.abc import Callable
+from ipaddress import ip_address
 
 from aiohttp import web
 
@@ -27,6 +30,27 @@ from .encryption import KeyIdMismatch
 _LOGGER = logging.getLogger(__name__)
 
 Callbacks = dict[str, Callable[..., None]]
+
+
+async def _matches_host(host: str, peer: str) -> bool:
+    """Check the source IP against a configured address or hostname."""
+    if peer == host:
+        return True
+    if not host:
+        return False
+    try:
+        ip_address(host)
+    except ValueError:
+        # Manual entries can already contain a hostname.
+        try:
+            async with asyncio.timeout(5):
+                addresses = await asyncio.get_running_loop().getaddrinfo(
+                    host, None, family=socket.AF_INET, type=socket.SOCK_STREAM
+                )
+        except (OSError, TimeoutError, UnicodeError):
+            return False
+        return any(address[0] == peer for *_, address in addresses)
+    return False
 
 
 class LanServer:
@@ -82,6 +106,7 @@ class LanServer:
                 _LOGGER.warning(
                     "IP %s moved from %s to %s", ip, current.config.name, device.config.name
                 )
+                current.clear_command_peer(ip)
                 self._devices_by_ip.pop(ip, None)
             self._remove_device_ips(device)
             self._devices_by_ip[ip] = device
@@ -115,34 +140,45 @@ class LanServer:
             if callback := self._callbacks.get("unknown_key_id"):
                 callback(key_id, request.remote)
             return web.Response(status=404, text="Unknown key id")
+        ip = request.remote
+        host = device.config.host
+        if (
+            ip is None
+            or not await _matches_host(host, ip)
+            or device.config.host != host
+            or self._devices_by_key_id.get(key_id) is not device
+        ):
+            _LOGGER.debug("Key exchange from unexpected IP %s", ip)
+            return web.Response(status=404, text="Unknown device")
         try:
-            reply = device.handle_key_exchange(key)
+            reply = device.handle_key_exchange(key, ip)
         except (KeyIdMismatch, ValueError, KeyError, TypeError) as ex:
             _LOGGER.error("Invalid key exchange from %s: %s", request.remote, ex)
             return web.Response(status=400, text="Invalid key exchange")
-        self._bind_ip(device, request.remote)
         return web.json_response(reply)
 
     async def _commands_handler(self, request: web.Request) -> web.Response:
-        device = self._devices_by_ip.get(request.remote)
-        if device is None:
-            # Single-device servers can serve by elimination; on multi-device
-            # setups an unknown source cannot be trusted with commands.
-            if len(self._devices_by_key_id) == 1:
-                device = next(iter(self._devices_by_key_id.values()))
-            else:
-                _LOGGER.debug("Commands poll from unknown IP %s", request.remote)
-                return web.Response(status=404, text="Unknown device")
+        ip = request.remote
+        if ip is None:
+            return web.Response(status=404, text="Unknown device")
+        matches = [device for device in self._devices_by_key_id.values() if device.command_peer == ip]
+        if len(matches) != 1:
+            _LOGGER.debug("Commands poll without a unique session at %s", ip)
+            return web.Response(status=404, text="Unknown device")
+        device = matches[0]
         return web.json_response(device.session.encrypt_message(device.handle_commands_request()))
 
     async def _datapoint_handler(self, request: web.Request) -> web.Response:
+        ip = request.remote
+        if ip is None:
+            return web.Response(status=400, text="Missing peer address")
         try:
             data = await request.json()
         except (TypeError, ValueError):
             return web.Response(status=400, text="Invalid JSON")
         if not isinstance(data, dict):
             return web.Response(status=400, text="Invalid datapoint")
-        device = self._devices_by_ip.get(request.remote)
+        device = self._devices_by_ip.get(ip)
         decrypted = None
         if device is not None:
             decrypted = device.try_decrypt_update(data)
@@ -150,21 +186,23 @@ class LanServer:
             # Source-IP mapping stale (IPs swapped): try every device session;
             # a valid signature is cryptographic proof of identity.
             for candidate in self._devices_by_key_id.values():
+                if candidate is device:
+                    continue
                 decrypted = candidate.try_decrypt_update(data)
                 if decrypted is not None:
                     device = candidate
                     _LOGGER.info(
                         "Datapoint from %s attributed to %s by signature",
-                        request.remote,
+                        ip,
                         candidate.config.name,
                     )
                     break
         if decrypted is None or device is None:
-            _LOGGER.error("Failed to decrypt/validate datapoint from %s", request.remote)
+            _LOGGER.error("Failed to decrypt/validate datapoint from %s", ip)
             if callback := self._callbacks.get("invalid_datapoint"):
-                callback(request.remote)
+                callback(ip)
             return web.Response(status=400, text="Invalid signature")
-        self._bind_ip(device, request.remote)
+        self._bind_ip(device, ip)
         try:
             device.handle_property_update(decrypted)
         except Exception:  # noqa: BLE001 - never break the module's poll loop

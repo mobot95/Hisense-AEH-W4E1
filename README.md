@@ -21,13 +21,10 @@ air-conditioner model I currently list as hardware-verified. Other units may
 work when they expose the same Ayla properties, but a supported cloud login does
 not by itself prove that the air conditioner uses the supported LAN protocol.
 
-Version 1.0.0 supports **Home Assistant 2026.10 and newer**. Supported
-versions are verified on 2026.10.4 (physical unit) and 2026.11.1 (automated
-suite). Take a Home Assistant backup before upgrading a working installation.
-
-The automated suite runs against Home Assistant 2026.11.1. Startup, encrypted
-state updates and the corrected off-to-new-mode sequence were also verified on
-the Hisense TQ25XE0CG with Home Assistant 2026.10.4.
+The minimum supported version is **Home Assistant 2026.10**. The automated suite
+runs against Home Assistant 2026.11.1. Startup, encrypted state updates and
+off-to-new-mode operation have been verified on the Hisense TQ25XE0CG with
+Home Assistant 2026.10.4.
 
 ## What is verified, and what is only expected to work
 
@@ -102,20 +99,26 @@ The main climate entity provides:
 
 - off, fan-only, heat, cool, dry and auto modes;
 - target and room temperature;
-- auto, quiet, low, medium, high and maximum fan speeds;
+- auto, lower, low, medium, high and maximum fan speeds;
 - independent vertical and horizontal swing controls;
-- Eco, fast heat/cool, 8 °C heat and sleep curves 1–4.
+- Quiet, Eco, fast heat/cool, 8 °C heat and sleep curves 1–4.
+
+Quiet is listed in the climate entity's presets for every unit. On compatible
+firmware it reduces fan speed, shown as Lower in Home Assistant.
 
 Additional entities include:
 
-- display backlight and silent-mode switches;
-- display-power and double-frequency switches, disabled by default;
+- display backlight, display-power and double-frequency switches, all disabled
+  by default because their effects have not been verified on the supported hardware;
 - humidity and room-temperature sensors;
 - voltage and electricity diagnostics, disabled by default;
 - filter-cleaning and aggregate fault binary sensors.
 
 The implementation supports both individual `t_*` properties and firmware
 that combines its main settings in the `t_control_value` bitmap.
+The physical display can respond to the remote control's DIMMER button
+independently of the LAN dimmer property. If you enable the backlight switch,
+its reported state may differ from the physical display.
 
 ## Installation
 
@@ -135,7 +138,18 @@ retry:
 2. Download **Hisense AEH-W4E1** and restart Home Assistant.
 
 When updating to a new version, redownload the integration in HACS and
-restart Home Assistant: existing config entries and entities are kept.
+restart Home Assistant. Existing configuration entries are kept.
+
+### Upgrade to 1.0.1
+
+The **Silent mode** switch is removed when the integration loads. For dashboard
+controls, select **Quiet** from the climate entity's preset menu. For
+automations, use `climate.set_preset_mode` with `preset_mode: quiet` and target
+the climate entity. Set `preset_mode: none` to clear the active preset.
+
+New **Display backlight** entities are disabled by default. Existing backlight
+entities keep their enabled or disabled setting. The full list of changes is
+in the [changelog](CHANGELOG.md).
 
 ## Setup
 
@@ -155,19 +169,21 @@ entries use the same server-port option.
 | Option | Default | Valid values and use |
 |---|---:|---|
 | LAN server port | `0` | `0` asks the operating system for a free port; use `1–65535` only for a fixed firewall rule. |
-| Advertised local IP | automatic | An IPv4 address on the module's subnet. Set it when Home Assistant has several interfaces or VLANs. |
+| Advertised local IP | automatic | Optional IPv4 address on the module's subnet. Leave blank for automatic selection or set it to select a specific Home Assistant interface. |
 | Full status refresh | 600 s | Minimum 60 s. Push updates still arrive between refreshes. |
 | Keep-alive | 10 s | Minimum 5 s. Lower values add traffic without improving normal operation. |
-| Scan network | inferred `/24` | Optional IPv4 CIDR used for lost-device recovery and the scan action. The largest accepted range is `/22`. |
+| Network for targeted scans | inferred `/24` | Optional IPv4 CIDR used for recovery of configured units and the manual scan action. Leave blank for inference. The largest accepted range is `/22`. |
 
 ## Network recovery and known limits
 
-- A command is not released from the queue until the source address has been
-  confirmed by a valid encrypted exchange.
-- After repeated registration failures, an entry created through the cloud
-  flow is searched by MAC address. Scans are retried while the device remains
-  unreachable. A newly learned IP is persisted only after the module
-  authenticates at that address.
+- The LAN server accepts key exchanges from the configured module's IP and
+  command polls from the current session's peer. A verified signed datapoint
+  confirms availability and unlocks queued writes.
+- A configured unit with a known MAC address is searched by MAC after repeated
+  registration failures or sustained absence of authenticated callbacks.
+  Scans are retried until the unit reconnects. A recovered IP is saved after
+  the server verifies a signed datapoint from it. The session and queued
+  commands are preserved when the new address is saved.
 - Manual entries do not contain a MAC address, so they cannot be relocated by
   MAC. Give those units a DHCP reservation or use **Reconfigure** after an IP
   change.
@@ -233,9 +249,10 @@ entry again through the one-time cloud flow).
 ### Sleep does not change immediately
 
 Sleep curves use the separate `t_sleep` property even on bitmap-capable
-firmware. Some firmware confirms that write slowly, so the integration retries
-it for about 90 seconds and stops as soon as the module reports the requested
-curve.
+firmware. The dashboard keeps the selected curve visible while the module
+confirms it. You can adjust temperature while confirmation is pending. If the
+module still reports a different curve, the integration retries the current
+selection within a 90-second window.
 
 Diagnostics are available from the integration menu. LAN keys, key IDs, IPs,
 MAC addresses, DSNs and network options are redacted.

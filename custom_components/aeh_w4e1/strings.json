@@ -74,7 +74,10 @@
           "local_ip": "IP address advertised to the ACs (empty = auto-detect; set it when HA is on a different subnet/VLAN)",
           "refresh_interval": "Full status refresh interval (seconds)",
           "keepalive_interval": "Keep-alive registration interval (seconds)",
-          "scan_network": "Network for targeted scans: rediscovery of unreachable modules and the scan service (CIDR, empty = inferred)"
+          "scan_network": "Network for targeted scans"
+        },
+        "data_description": {
+          "scan_network": "Optional IPv4 network in CIDR notation for manual scans and recovery of configured units. Leave blank to infer the local network."
         }
       }
     },
@@ -165,6 +168,7 @@
           },
           "preset_mode": {
             "state": {
+              "quiet": "Quiet",
               "none": "None",
               "eco": "Eco",
               "fast_heat_cool": "Fast cool/heat",
@@ -193,9 +197,6 @@
     "switch": {
       "backlight": {
         "name": "Display backlight"
-      },
-      "silent_mode": {
-        "name": "Silent mode"
       },
       "display_power": {
         "name": "Display power"

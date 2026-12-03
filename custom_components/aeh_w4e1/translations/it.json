@@ -74,7 +74,10 @@
           "local_ip": "Indirizzo IP pubblicizzato ai condizionatori (vuoto = rilevamento automatico; impostalo se HA è su una sottorete/VLAN diversa)",
           "refresh_interval": "Intervallo di aggiornamento completo dello stato (secondi)",
           "keepalive_interval": "Intervallo di registrazione keep-alive (secondi)",
-          "scan_network": "Rete per le scansioni mirate: rediscovery dei moduli irraggiungibili e servizio scan (CIDR, vuoto = dedotta)"
+          "scan_network": "Rete per le scansioni mirate"
+        },
+        "data_description": {
+          "scan_network": "Sottorete IPv4 facoltativa in formato CIDR per le scansioni manuali e per ritrovare le unità già configurate. Lascia vuoto per dedurre automaticamente la rete locale."
         }
       }
     },
@@ -165,6 +168,7 @@
           },
           "preset_mode": {
             "state": {
+              "quiet": "Quiet",
               "none": "Nessuno",
               "eco": "Eco",
               "fast_heat_cool": "Riscald/raffreddamento rapido",
@@ -193,9 +197,6 @@
     "switch": {
       "backlight": {
         "name": "Retroilluminazione display"
-      },
-      "silent_mode": {
-        "name": "Modalità silenziosa"
       },
       "display_power": {
         "name": "Accensione display"

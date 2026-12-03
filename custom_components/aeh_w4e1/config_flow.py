@@ -363,8 +363,8 @@ class AehW4e1ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return AehW4e1OptionsFlowHandler()
 
 
-class AehW4e1OptionsFlowHandler(config_entries.OptionsFlow):
-    """Handle options: server port, advertised IP, intervals, scanning."""
+class AehW4e1OptionsFlowHandler(config_entries.OptionsFlowWithReload):
+    """Handle network and polling options."""
 
     async def async_step_init(self, user_input=None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
@@ -372,8 +372,8 @@ class AehW4e1OptionsFlowHandler(config_entries.OptionsFlow):
             server_port = int(user_input[CONF_SERVER_PORT])
             refresh_interval = int(user_input[CONF_REFRESH_INTERVAL])
             keepalive_interval = int(user_input[CONF_KEEPALIVE_INTERVAL])
-            local_ip = user_input[CONF_LOCAL_IP].strip()
-            scan_network = user_input[CONF_SCAN_NETWORK].strip()
+            local_ip = user_input.get(CONF_LOCAL_IP, "").strip()
+            scan_network = user_input.get(CONF_SCAN_NETWORK, "").strip()
             if not 0 <= server_port <= 65535:
                 errors[CONF_SERVER_PORT] = "invalid_port"
             if refresh_interval < MIN_REFRESH_INTERVAL:
@@ -400,7 +400,9 @@ class AehW4e1OptionsFlowHandler(config_entries.OptionsFlow):
                 return self.async_create_entry(
                     title="",
                     data={
-                        **user_input,
+                        CONF_SERVER_PORT: server_port,
+                        CONF_REFRESH_INTERVAL: refresh_interval,
+                        CONF_KEEPALIVE_INTERVAL: keepalive_interval,
                         CONF_LOCAL_IP: local_ip,
                         CONF_SCAN_NETWORK: scan_network,
                     },
@@ -414,9 +416,8 @@ class AehW4e1OptionsFlowHandler(config_entries.OptionsFlow):
                         CONF_SERVER_PORT,
                         default=options.get(CONF_SERVER_PORT, DEFAULT_SERVER_PORT),
                     ): int,
-                    vol.Required(
+                    vol.Optional(
                         CONF_LOCAL_IP,
-                        default=options.get(CONF_LOCAL_IP, ""),
                         description={"suggested_value": options.get(CONF_LOCAL_IP, "")},
                     ): str,
                     vol.Required(
@@ -427,9 +428,8 @@ class AehW4e1OptionsFlowHandler(config_entries.OptionsFlow):
                         CONF_KEEPALIVE_INTERVAL,
                         default=options.get(CONF_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_INTERVAL),
                     ): int,
-                    vol.Required(
+                    vol.Optional(
                         CONF_SCAN_NETWORK,
-                        default=options.get(CONF_SCAN_NETWORK, ""),
                         description={"suggested_value": options.get(CONF_SCAN_NETWORK, "")},
                     ): str,
                 }

@@ -5,6 +5,52 @@ project follows semantic versioning for published releases.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-03
+
+### Removed
+
+- Remove the standalone **Silent mode** switch from the entity registry.
+  Update dashboards and automations that use it to target the climate entity
+  with `climate.set_preset_mode` and `preset_mode: quiet`.
+
+### Added
+
+- Add **Quiet** to the climate presets for all configured units. The effect
+  depends on the module's firmware.
+
+### Changed
+
+- Register **Display backlight** disabled by default, alongside **Display
+  power** and **Double frequency**. Existing backlight entities keep their
+  registry settings.
+- Make **Advertised local IP** and **Network for targeted scans** optional in
+  the options form. Clearing either override restores automatic inference.
+
+### Fixed
+
+- Keep the requested HVAC mode visible during power and mode changes. When
+  starting in a different mode, confirm the mode before sending power-on.
+  Skip redundant writes when the unit already reports the requested setting.
+- Keep preset selection stable during confirmation, including Eco to Quiet
+  and changes between sleep curves. Report Lower fan speed while Quiet is
+  selected.
+- Let temperature and other independent commands proceed while a preset is
+  waiting for confirmation. Apply the latest selection across direct property
+  writes and climate presets. Preserve unrelated writes if a property times out.
+- Show an unknown state for display and double-frequency switches when Home
+  Assistant has no value for them.
+- Accept a fresh datapoint sequence after a new LAN key exchange. Recover
+  configured units by MAC when registration succeeds without an authenticated
+  callback, and keep the active session and queued commands when saving the
+  confirmed new address.
+
+### Security
+
+- Accept LAN key exchanges only from the configured module's address and
+  command polls only from the session's peer. Require a verified signed
+  datapoint before making the unit available, releasing queued writes, or
+  saving a new address.
+
 ## [1.0.0] - 2026-11-14
 
 ### Added

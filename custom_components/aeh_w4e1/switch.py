@@ -4,14 +4,17 @@ import logging
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import async_get_device
+from .const import DOMAIN
 from .device import AehW4e1Device
 from .entity import AehW4e1Base, device_unique_id
-from .protocol import DoubleFrequency
+from .protocol import Dimmer, DoubleFrequency
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,10 +26,7 @@ def _build_descriptions() -> list[SwitchEntityDescription]:
         SwitchEntityDescription(
             key="t_backlight",
             translation_key="backlight",
-        ),
-        SwitchEntityDescription(
-            key="t_fan_mute",
-            translation_key="silent_mode",
+            entity_registry_enabled_default=False,
         ),
         SwitchEntityDescription(
             key="t_display_power",
@@ -51,6 +51,15 @@ async def async_setup_entry(
     device = async_get_device(hass, entry.entry_id)
     if device is None:
         return
+    # Quiet moved to the climate presets. Retire only this entry's old switch.
+    registry = er.async_get(hass)
+    for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if (
+            entity.domain == Platform.SWITCH
+            and entity.platform == DOMAIN
+            and entity.unique_id.endswith("-t_fan_mute")
+        ):
+            registry.async_remove(entity.entity_id)
     async_add_entities(
         AehW4e1Switch(entry, device, description) for description in _build_descriptions()
     )
@@ -71,19 +80,19 @@ class AehW4e1Switch(AehW4e1Base, SwitchEntity):
         self._attr_unique_id = f"{device_unique_id(device)}-{description.key}"
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         key = self.entity_description.key
-        raw = int(self._device.get(key) or 0)
+        raw = self._device.get(key)
+        if raw is None:
+            return None
         if key == "t_backlight":
-            # Dimmer semantics are inverted on the device (ON is encoded as 0).
-            return raw == 0
+            return raw == Dimmer.ON
         return bool(raw)
 
     async def async_turn_on(self) -> None:
         key = self.entity_description.key
         if key == "t_backlight":
-            # Dimmer semantics are inverted on the device (ON = 0).
-            await self._device.send_command(key, 0)
+            await self._device.send_command(key, int(Dimmer.ON))
         elif key == "t_run_mode":
             await self._device.send_command(key, int(DoubleFrequency.ON))
         else:
@@ -92,7 +101,7 @@ class AehW4e1Switch(AehW4e1Base, SwitchEntity):
     async def async_turn_off(self) -> None:
         key = self.entity_description.key
         if key == "t_backlight":
-            await self._device.send_command(key, 1)
+            await self._device.send_command(key, int(Dimmer.OFF))
         elif key == "t_run_mode":
             await self._device.send_command(key, int(DoubleFrequency.OFF))
         else:
