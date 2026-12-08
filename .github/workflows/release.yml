@@ -1,0 +1,111 @@
+name: Release HACS integration
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and verify release package
+        id: package
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected a stable release tag in the form vMAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "The release tag must point to a commit on main." >&2
+            exit 1
+          fi
+
+          component=custom_components/aeh_w4e1
+          version=$(jq -er '.version' "$component/manifest.json")
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "The tag and manifest.json version must match." >&2
+            exit 1
+          fi
+
+          asset_name=$(jq -er 'select(.zip_release == true) | .filename' hacs.json)
+          if [[ ! "$asset_name" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*\.zip$ ]]; then
+            echo "hacs.json must specify a ZIP filename without a directory." >&2
+            exit 1
+          fi
+
+          archive="$RUNNER_TEMP/$asset_name"
+          git archive --format=zip --output="$archive" "HEAD:$component"
+          unzip -tq "$archive"
+
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v version="$version" '
+            found && /^## / { exit }
+            found { print }
+            index($0, "## [" version "] - ") == 1 { found = 1 }
+          ' CHANGELOG.md > "$notes"
+          if ! grep -q '[^[:space:]]' "$notes"; then
+            echo "CHANGELOG.md must contain release notes for $version." >&2
+            exit 1
+          fi
+
+          printf 'asset_path=%s\nasset_name=%s\nasset_size=%s\nnotes_path=%s\n' \
+            "$archive" "$asset_name" "$(wc -c < "$archive" | tr -d '[:space:]')" "$notes" \
+            >> "$GITHUB_OUTPUT"
+
+      - name: Publish release with ZIP
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_PATH: ${{ steps.package.outputs.asset_path }}
+          ASSET_NAME: ${{ steps.package.outputs.asset_name }}
+          ASSET_SIZE: ${{ steps.package.outputs.asset_size }}
+          NOTES_PATH: ${{ steps.package.outputs.notes_path }}
+        run: |
+          fields=isDraft,isPrerelease,assets
+          if ! release=$(gh release view "$RELEASE_TAG" --json "$fields"); then
+            gh release create "$RELEASE_TAG" --verify-tag --draft \
+              --title "$RELEASE_TAG" --notes-file "$NOTES_PATH"
+            release=$(gh release view "$RELEASE_TAG" --json "$fields")
+          fi
+
+          if jq -e '.isPrerelease' <<< "$release" > /dev/null; then
+            echo "An existing prerelease uses $RELEASE_TAG." >&2
+            exit 1
+          fi
+          draft=$(jq -r '.isDraft' <<< "$release")
+          asset=$(jq -r --arg name "$ASSET_NAME" '
+            .assets[] | select(.name == $name) | [.state, .size] | @tsv
+          ' <<< "$release")
+
+          # A rerun can resume an unpublished draft after an interrupted upload.
+          if [[ "$asset" != $'uploaded\t'"$ASSET_SIZE" ]]; then
+            if [[ "$draft" != true ]]; then
+              echo "The published release lacks the expected ZIP asset." >&2
+              exit 1
+            fi
+            case "$asset" in
+              '') gh release upload "$RELEASE_TAG" "$ASSET_PATH" ;;
+              starter$'\t'*) gh release upload "$RELEASE_TAG" "$ASSET_PATH" --clobber ;;
+              *) echo "The draft contains a different ZIP asset." >&2; exit 1 ;;
+            esac
+          fi
+
+          if [[ "$draft" == true ]]; then
+            gh release edit "$RELEASE_TAG" --draft=false --verify-tag
+          fi

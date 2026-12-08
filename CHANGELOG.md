@@ -20,6 +20,8 @@ project follows semantic versioning for published releases.
 
 ### Changed
 
+- Distribute the HACS installation package as `aeh_w4e1.zip`, built and
+  attached automatically when a release tag is pushed.
 - Register **Display backlight** disabled by default, alongside **Display
   power** and **Double frequency**. Existing backlight entities keep their
   registry settings.

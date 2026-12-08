@@ -1,5 +1,7 @@
 {
   "name": "Hisense AEH-W4E1",
   "render_readme": true,
-  "homeassistant": "2026.10.0"
+  "homeassistant": "2026.10.0",
+  "zip_release": true,
+  "filename": "aeh_w4e1.zip"
 }
